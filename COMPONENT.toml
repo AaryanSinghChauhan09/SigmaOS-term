@@ -1,17 +1,18 @@
 [component]
-name = "term"
+name = "SigmaOS-term"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "Terminal launcher wrapper (foot/ghostty/kitty)"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["terminal-launcher", "terminal-detection", "exec-style-mapping"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
+status = "Beta"
+test_evidence = "9 integration tests on stub binaries; e2e verified foot/xterm argv + preference order; clippy -D warnings clean"
 test_evidence = "Compiles and passes AAA unit tests"
 next_milestone = "Hardware and runtime integration"

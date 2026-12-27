@@ -1,18 +1,22 @@
 [package]
-name = "term"
+name = "sigmaos_term"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: term"
-repository = "https://github.com/AaryanSinghChauhan09/term"
+description = "Terminal launcher wrapper for SigmaOS (foot/ghostty/kitty/alacritty/wezterm)"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-term"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
+[[bin]]
+name = "sigmaos-term"
+path = "src/main.rs"
+
 [lib]
-name = "term_lib"
+name = "sigmaos_term_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 

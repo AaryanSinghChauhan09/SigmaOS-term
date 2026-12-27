@@ -1,445 +1,409 @@
-//! term — Terminal launcher wrapper (foot/ghostty/kitty)
+//! SigmaOS-term — terminal emulator detection and launch wrapper.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Finds terminal emulators in a deterministic preference order, understands
+//! per-emulator command-execution flags (`-e`, `--`, `kitten @`, etc.), and
+//! launches commands in a detached terminal. Inspired by `xdg-terminal-exec`
+//! and freedesktop `terminals.list`, with a SigmaOS preference profile.
+//!
+//! Test hooks: `SIGMAOS_TERM_PATH` (binary search path),
+//! `SIGMAOS_TERMINALS_LIST` (terminals.list fixture),
+//! `SIGMAOS_TERMINAL` (force terminal), `SIGMAOS_SESSION_TYPE`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Errors raised by the terminal launcher.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TermError {
+    /// I/O failure.
+    Io(String),
+    /// No terminal emulator found.
+    NoTerminal,
+    /// Named terminal not installed.
+    NotInstalled(String),
+    /// Spawn failed.
+    SpawnFailed(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl fmt::Display for TermError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TermError::Io(m) => write!(f, "io: {m}"),
+            TermError::NoTerminal => write!(f, "no terminal emulator found"),
+            TermError::NotInstalled(t) => write!(f, "terminal not installed: {t}"),
+            TermError::SpawnFailed(m) => write!(f, "spawn failed: {m}"),
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+impl std::error::Error for TermError {}
+
+/// A detected terminal emulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terminal {
+    /// Canonical name (binary basename).
+    pub name: String,
+    /// Absolute path to the binary.
+    pub path: PathBuf,
+    /// How this emulator accepts a command to execute.
+    pub exec_style: ExecStyle,
+    /// Source of detection: `env`, `terminals.list`, `path`, or `preference`.
+    pub source: String,
+    /// True for the SigmaOS-preferred default.
+    pub preferred: bool,
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// How a terminal emulator takes a command to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStyle {
+    /// `-e CMD ARGS...` (xterm, gnome-terminal, konsole, xfce4-terminal, ...)
+    DashE,
+    /// `-- CMD ARGS...` (foot, ghostty, alacritty, wezterm-ish)
+    DoubleDash,
+    /// `--command CMD ARGS...` (some VTE terminals)
+    CommandFlag,
+    /// `start -- CMD ARGS...` (wezterm)
+    WeztermStart,
+    /// `kitten @ launch --argv CMD...` (kitty)
+    KittyKitten,
+    /// `-e` with shell-wrapped command (terminology, st via -e)
+    ShellWrap,
+    /// Unknown — caller must supply explicit args.
+    Unknown,
+}
 
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+/// SigmaOS preference order (most preferred first).
+/// foot/ghostty/kitty are modern Wayland-native; alacritty/wezterm GPU;
+/// xterm-family last resort.
+pub const PREFERENCE_ORDER: &[&str] = &[
+    "foot",
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "contour",
+    "ptyxis",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "mate-terminal",
+    "lxterminal",
+    "terminology",
+    "st",
+    "xterm",
+];
+
+/// Extra aliases mapping binary names → exec style.
+fn exec_style_for(name: &str) -> ExecStyle {
+    match name {
+        "kitty" => ExecStyle::KittyKitten,
+        "wezterm" | "wezterm-gui" => ExecStyle::WeztermStart,
+        "gnome-terminal" | "kgx" | "gnome-console" => ExecStyle::CommandFlag,
+        "konsole"
+        | "xfce4-terminal"
+        | "mate-terminal"
+        | "lxterminal"
+        | "terminator"
+        | "tilix"
+        | "guake"
+        | "yakuake"
+        | "tilda"
+        | "sakura"
+        | "roxterm"
+        | "st"
+        | "xterm"
+        | "uxterm"
+        | "rxvt"
+        | "rxvt-unicode"
+        | "aterm"
+        | "eterm"
+        | "mlterm"
+        | "pantheon-terminal"
+        | "io.elementary.terminal" => ExecStyle::DashE,
+        "foot" | "ghostty" | "alacritty" | "contour" | "ptyxis" | "hyper" | "rio" | "black-box"
+        | "footclient" => ExecStyle::DoubleDash,
+        "terminology" => ExecStyle::ShellWrap,
+        _ => ExecStyle::Unknown,
+    }
+}
+
+/// Public exec-style lookup (used by tests and embedders).
+pub fn exec_style_for_test(name: &str) -> ExecStyle {
+    exec_style_for(name)
+}
+
+/// Display names for known terminals (for `info`).
+fn display_name(name: &str) -> &'static str {
+    match name {
+        "foot" => "Foot terminal emulator",
+        "ghostty" => "Ghostty terminal emulator",
+        "kitty" => "Kitty terminal emulator",
+        "alacritty" => "Alacritty terminal emulator",
+        "wezterm" | "wezterm-gui" => "WezTerm terminal emulator",
+        "contour" => "Contour terminal emulator",
+        "ptyxis" => "Ptyxis terminal emulator",
+        "gnome-terminal" | "kgx" | "gnome-console" => "GNOME Terminal",
+        "konsole" => "KDE Konsole",
+        "xfce4-terminal" => "XFCE Terminal",
+        "mate-terminal" => "MATE Terminal",
+        "lxterminal" => "LXTerminal",
+        "terminology" => "Enlightenment Terminology",
+        "st" => "suckless st",
+        "xterm" => "XTerm",
+        _ => "terminal emulator",
+    }
+}
+
+/// Session type: wayland | x11 | tty | unknown.
+pub fn session_type() -> String {
+    if let Ok(t) = std::env::var("SIGMAOS_SESSION_TYPE") {
+        return t;
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "wayland".into()
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "x11".into()
+    } else {
+        "tty".into()
+    }
+}
+
+/// Colon-separated search path (test hook) or real PATH.
+fn search_path() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("SIGMAOS_TERM_PATH") {
+        return std::env::split_paths(&p).collect();
+    }
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default()
+}
+
+/// Find `name` as an executable in the search path.
+fn find_binary(name: &str) -> Option<PathBuf> {
+    for dir in search_path() {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            // crude exec check: any file counts (tests use stub scripts)
+            return Some(cand);
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
     }
+    None
+}
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
+/// Parse a freedesktop `terminals.list` file → desktop file ids.
+/// Format: one `foo.desktop` per line, `#` comments.
+pub fn parse_terminals_list(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.trim_end_matches(".desktop").to_string())
+        .collect()
+}
 
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
+/// Read the system terminals.list (honors `SIGMAOS_TERMINALS_LIST`).
+pub fn terminals_list_entries() -> Vec<String> {
+    let path = std::env::var_os("SIGMAOS_TERMINALS_LIST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/xdg/terminals.list"));
+    fs::read_to_string(&path)
+        .map(|s| parse_terminals_list(&s))
+        .unwrap_or_default()
+}
 
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
+/// Map a .desktop id to a likely binary name.
+fn desktop_id_to_binary(id: &str) -> String {
+    // org.foo.Terminal → foo-terminal heuristics; keep simple:
+    id.rsplit('.').next().unwrap_or(id).to_lowercase()
+}
 
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
+/// Detect all installed terminals in preference order.
+pub fn terminals() -> Vec<Terminal> {
+    let mut found: Vec<Terminal> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
 
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+    // 1. $SIGMAOS_TERMINAL / $TERMINAL env
+    for var in ["SIGMAOS_TERMINAL", "TERMINAL"] {
+        if let Ok(v) = std::env::var(var) {
+            let name = v.rsplit('/').next().unwrap_or(&v).to_string();
+            if let Some(path) =
+                find_binary(&name).or_else(|| Path::new(&v).is_file().then(|| PathBuf::from(&v)))
+            {
+                if seen.insert(name.clone()) {
+                    let style_name = name.clone();
+                    found.push(Terminal {
+                        name,
+                        path,
+                        exec_style: exec_style_for(&style_name),
+                        source: format!("${var}"),
+                        preferred: false,
+                    });
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
+    // 2. terminals.list desktop ids
+    for id in terminals_list_entries() {
+        let bin = desktop_id_to_binary(&id);
+        for cand in [bin.clone(), format!("{id}-terminal"), id.clone()] {
+            if let Some(path) = find_binary(&cand) {
+                if seen.insert(cand.clone()) {
+                    let style_name = cand.clone();
+                    found.push(Terminal {
+                        name: cand,
+                        path,
+                        exec_style: exec_style_for(&style_name),
+                        source: "terminals.list".into(),
+                        preferred: false,
+                    });
                 }
-                done += 1;
+                break;
             }
         }
-        Ok(())
     }
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+    // 3. PATH scan in preference order
+    for name in PREFERENCE_ORDER {
+        if seen.contains(*name) {
+            continue;
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        if let Some(path) = find_binary(name) {
+            seen.insert((*name).to_string());
+            found.push(Terminal {
+                name: (*name).to_string(),
+                path,
+                exec_style: exec_style_for(name),
+                source: "path".into(),
+                preferred: false,
+            });
         }
+    }
+
+    // mark preferred = first PREFERENCE_ORDER hit
+    if let Some(first) = found
+        .iter_mut()
+        .find(|t| PREFERENCE_ORDER.contains(&t.name.as_str()))
+    {
+        first.preferred = true;
+    }
+    found
+}
+
+/// Pick the default terminal: env override wins, else first preference-order
+/// hit, else first detected.
+pub fn default_terminal() -> Result<Terminal, TermError> {
+    let ts = terminals();
+    if let Ok(v) = std::env::var("SIGMAOS_TERMINAL") {
+        let name = v.rsplit('/').next().unwrap_or(&v).to_string();
+        if let Some(t) = ts.iter().find(|t| t.name == name) {
+            return Ok(t.clone());
+        }
+        // env set but not found → error rather than silent fallback
+        return Err(TermError::NotInstalled(name));
+    }
+    ts.iter()
+        .find(|t| t.preferred)
+        .or_else(|| ts.first())
+        .cloned()
+        .ok_or(TermError::NoTerminal)
+}
+
+/// Build argv to launch `cmd` inside `term` (command excluded).
+pub fn launch_args(term: &Terminal, cmd: &[String]) -> Vec<String> {
+    match term.exec_style {
+        ExecStyle::DashE => {
+            let mut a = vec!["-e".to_string()];
+            a.extend(cmd.iter().cloned());
+            a
+        }
+        ExecStyle::DoubleDash => {
+            let mut a = vec!["--".to_string()];
+            a.extend(cmd.iter().cloned());
+            a
+        }
+        ExecStyle::CommandFlag => {
+            // kgx/gnome-terminal style: -- COMMAND ARGS...
+            let mut a = vec!["--".to_string()];
+            a.extend(cmd.iter().cloned());
+            a
+        }
+        ExecStyle::WeztermStart => {
+            let mut a = vec!["start".to_string(), "--".to_string()];
+            a.extend(cmd.iter().cloned());
+            a
+        }
+        ExecStyle::KittyKitten => {
+            let mut a = vec![
+                "kitten".to_string(),
+                "@".to_string(),
+                "launch".to_string(),
+                "--argv".to_string(),
+            ];
+            a.extend(cmd.iter().cloned());
+            a
+        }
+        ExecStyle::ShellWrap => {
+            // terminology -e takes a single shell-evaluated string
+            vec!["-e".to_string(), cmd.join(" ")]
+        }
+        ExecStyle::Unknown => cmd.to_vec(),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+/// Launch `cmd` in a detached terminal. Returns the child (caller may drop
+/// it — the terminal outlives us by design on most emulators).
+pub fn launch(term: &Terminal, cmd: &[String]) -> Result<std::process::Child, TermError> {
+    if cmd.is_empty() {
+        return Err(TermError::SpawnFailed("empty command".into()));
     }
+    let args = launch_args(term, cmd);
+    Command::new(&term.path)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| TermError::SpawnFailed(format!("{}: {e}", term.name)))
+}
 
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
+/// Launch in the default terminal.
+pub fn launch_default(cmd: &[String]) -> Result<std::process::Child, TermError> {
+    let t = default_terminal()?;
+    launch(&t, cmd)
+}
 
-        // Act
-        let res = c.run();
+/// Status report for `status`/`doctor`.
+pub fn status() -> String {
+    let ts = terminals();
+    let default = default_terminal().ok();
+    format!(
+        "session:    {}\nterminals: {}\ndefault:    {}\nsearch:     {}",
+        session_type(),
+        ts.len(),
+        default
+            .map(|t| format!("{} ({})", t.name, t.path.display()))
+            .unwrap_or_else(|| "none".into()),
+        std::env::var("SIGMAOS_TERM_PATH")
+            .or_else(|_| std::env::var("PATH"))
+            .unwrap_or_default(),
+    )
+}
 
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+/// Human description for `info NAME`.
+pub fn info(name: &str) -> Option<String> {
+    let ts = terminals();
+    let t = ts.iter().find(|t| t.name == name)?;
+    Some(format!(
+        "{}\n  path:       {}\n  exec style: {:?}\n  source:     {}\n  preferred:  {}",
+        display_name(&t.name),
+        t.path.display(),
+        t.exec_style,
+        t.source,
+        t.preferred,
+    ))
 }
