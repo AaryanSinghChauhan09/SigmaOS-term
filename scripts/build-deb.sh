@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: Terminal launcher wrapper for SigmaOS (foot/ghostty/kitty/alacritty/wezterm)
- Terminal launcher wrapper for SigmaOS (foot/ghostty/kitty/alacritty/wezterm)
+ SigmaOS component: Terminal launcher wrapper for SigmaOS (foot/ghostty/kitty/alacritty/wezterm)
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
