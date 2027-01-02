@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SigmaOS-term — CLI entry point.
 //!
 //! Commands:
