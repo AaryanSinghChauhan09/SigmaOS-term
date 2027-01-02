@@ -1,0 +1,1 @@
+**SigmaOS-term** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-term) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-term/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
